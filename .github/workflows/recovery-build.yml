@@ -402,6 +402,8 @@ jobs:
         # vendorsetup.sh di device tree menimpa maintainer & avatar dengan milik kingD2N -> set ulang setelah lunch.
         export OF_MAINTAINER='${{ env.OF_MAINTAINER }}'
         unset OF_MAINTAINER_AVATAR
+        # Source OrangeFox terbaru menolak flag ini (nano kini dibangun bawaan); device tree masih mengisinya.
+        unset FOX_USE_NANO_EDITOR
         echo "== FOX_VARIANT=$FOX_VARIANT | maintainer=$OF_MAINTAINER =="
 
         # Lindungi agen runner dari OOM killer: kalau RAM habis, yang mati proses build (error terbaca
