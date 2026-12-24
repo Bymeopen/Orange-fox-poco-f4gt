@@ -1,0 +1,515 @@
+name: Recovery OFOX Build
+
+# Satu workflow untuk semua manifest OrangeFox (fox_12.1 / fox_14.1 / fox_16.0).
+# Semua pilihan berbentuk dropdown -- tinggal pilih lalu Run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      MANIFEST:
+        description: 'Manifest OrangeFox'
+        required: true
+        type: choice
+        default: 'fox_16.0'
+        options:
+          - 'fox_12.1'
+          - 'fox_14.1'
+          - 'fox_16.0'
+      DEVICE_TREE_BRANCH:
+        description: 'Branch device tree ingres'
+        required: true
+        type: choice
+        default: 'OFOX_New'
+        options:
+          - 'OFOX_New'
+          - 'OFOX'
+          - 'BETA'
+      VARIANT:
+        description: 'Varian (HyperOS = ROM stock/MIUI, Default = ROM custom AOSP)'
+        required: true
+        type: choice
+        default: 'Default'
+        options:
+          - 'HyperOS'
+          - 'Default'
+      HAPTIC:
+        description: 'Menu Haptic feedback + HAL vibrator qcom (pola OrangeFox-For-Marble). Hapus centang = getar biasa saja.'
+        required: true
+        type: boolean
+        default: true
+      PATCH_VERSION:
+        description: 'Nomor patch (jadi akhiran versi, mis. R11.x_2)'
+        required: true
+        type: choice
+        default: '4'
+        options: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+
+# Pengaturan tetap (jarang diubah). Ganti di sini kalau perlu.
+env:
+  SYNC_URL: 'https://gitlab.com/OrangeFox/sync.git'
+  DEVICE_TREE_URL: 'https://github.com/kingD2N/device_xiaomi_ingres_recovery'
+  DEVICE_PATH: 'device/xiaomi/ingres'
+  DEVICE_NAME: 'ingres'
+  MAKEFILE_NAME: 'twrp_ingres'
+  BUILD_TARGET: 'recovery'
+  OF_MAINTAINER: 'bymeopen'
+
+jobs:
+  build:
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+
+    - name: Check Out
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    # Semua perbedaan antar manifest dikumpulkan di sini.
+    - name: Konfigurasi manifest
+      id: cfg
+      run: |
+        case "${{ inputs.MANIFEST }}" in
+          fox_12.1) JDK=11; BR=12.1; SHORT=fox12; REL="ap2a ap1a trunk_staging";      INFO="Android 12 · resmi & STABIL" ;;
+          fox_14.1) JDK=17; BR=14.1; SHORT=fox14; REL="ap2a ap1a ap3a ap4a trunk_staging"; INFO="Android 14 · eksperimental" ;;
+          fox_16.0) JDK=21; BR=16.0; SHORT=fox16; REL="bp1a bp2a bp3a bp4a ap2a ap1a trunk_staging"; INFO="Android 16 · eksperimental" ;;
+        esac
+        WORK="$GITHUB_WORKSPACE/workspace"
+        SRC="$WORK/${{ inputs.MANIFEST }}"
+        {
+          echo "jdk=$JDK"
+          echo "short=$SHORT"
+          echo "info=$INFO"
+        } >> "$GITHUB_OUTPUT"
+        {
+          echo "SYNC_BRANCH=$BR"
+          echo "RELEASES=$REL"
+          echo "WORK=$WORK"
+          echo "SRC=$SRC"
+          echo "FOX_OUT=$SRC/out/target/product/$DEVICE_NAME"
+        } >> "$GITHUB_ENV"
+        echo "== ${{ inputs.MANIFEST }} | JDK $JDK | tree ${{ inputs.DEVICE_TREE_BRANCH }} | varian ${{ inputs.VARIANT }} =="
+
+    # Runner GitHub cuma ~14GB bebas; source OrangeFox butuh jauh lebih banyak.
+    - name: Bersihkan disk
+      uses: jlumbroso/free-disk-space@cf1e78c50ca91e757bab3edc229027eebfc07871 # main
+      with:
+        tool-cache: true
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: true
+        docker-images: true
+        swap-storage: true
+
+    - name: Bersihkan disk (slimhub)
+      uses: rokibhasansagar/slimhub_actions@c2a6e4317d3de2b623ac7395b05e9d2149e8289b # main
+
+    - name: Siapkan build environment
+      run: |
+        mkdir -p "$WORK" && cd "$WORK"
+        df -h
+        sudo apt-get update
+        DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq git python3 tar aria2
+        # Paket modul kernel runner (untuk zram) kadang sudah dihapus dari server Ubuntu
+        # (contoh: linux-modules-extra-7.0.0-1017-azure). Jangan sampai build gagal karena ini.
+        if ! DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq "linux-modules-extra-$(uname -r)"; then
+          echo "::notice::linux-modules-extra-$(uname -r) tidak tersedia -- dilewati (zram mungkin tidak aktif)"
+        fi
+        git clone https://gitlab.com/OrangeFox/misc/scripts
+        cd scripts
+        sudo bash setup/android_build_env.sh
+        # Android SDK tidak dipakai build fox_16.0 (OrangeFox16.yml yudharn yang sukses juga tidak memasangnya);
+        # dilewati supaya hemat waktu & disk (disk sisa dipakai untuk swap).
+        if [ "${{ inputs.MANIFEST }}" != "fox_16.0" ]; then
+          sed -i 's/cd -/cd ../g' setup/install_android_sdk.sh
+          sudo bash setup/install_android_sdk.sh
+        fi
+
+    - name: Install OpenJDK ${{ steps.cfg.outputs.jdk }}
+      uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+      with:
+        distribution: 'zulu'
+        java-version: ${{ steps.cfg.outputs.jdk }}
+
+    - name: Sync source OrangeFox (${{ inputs.MANIFEST }})
+      id: sync
+      run: |
+        cd "$WORK"
+        git clone "$SYNC_URL" sync
+        cd sync
+        echo "sync-commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        echo "== Commit repo sync: $(git log -1 --format='%H (%cI) %s') =="
+
+        # Jalur 16.0 memanggil "repo" langsung; pastikan tool & identitas git ada.
+        if ! command -v repo >/dev/null 2>&1; then
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          export PATH="$HOME/bin:$PATH"
+        fi
+        git config --global user.name "github-actions" || true
+        git config --global user.email "github-actions@users.noreply.github.com" || true
+
+        # Kalau skrip sync punya opsi --device, device tree ikut di-sync otomatis.
+        DEVICE_ARGS=""
+        if grep -q -- '--device' orangefox_sync.sh; then
+          DEVICE_ARGS="--device $DEVICE_NAME"
+          export INGRES_TREE_URL="$DEVICE_TREE_URL"
+          export INGRES_TREE_BRANCH="${{ inputs.DEVICE_TREE_BRANCH }}"
+        fi
+
+        # Exit code orangefox_sync.sh tidak bisa dipercaya -> cek build/envsetup.sh.
+        for attempt in 1 2 3 4 5; do
+          echo "== Sync percobaan $attempt/5 =="
+          ./orangefox_sync.sh --branch "$SYNC_BRANCH" --path "$SRC" $DEVICE_ARGS || true
+          [ -f "$SRC/build/envsetup.sh" ] && exit 0
+          echo "Sync belum lengkap, ulang 30 detik lagi..."
+          sleep 30
+        done
+        echo "::error::Sync gagal -- $SRC/build/envsetup.sh tidak ada."
+        exit 1
+
+    - name: Clone device tree (${{ inputs.DEVICE_TREE_BRANCH }})
+      run: |
+        cd "$SRC"
+        DEST="./$DEVICE_PATH"
+        BRANCH="${{ inputs.DEVICE_TREE_BRANCH }}"
+        if [ -d "$DEST/.git" ]; then
+          git -C "$DEST" fetch origin "$BRANCH"
+          git -C "$DEST" checkout "$BRANCH"
+          git -C "$DEST" pull --ff-only origin "$BRANCH"
+        else
+          git clone "$DEVICE_TREE_URL" -b "$BRANCH" "$DEST"
+        fi
+        echo "== Commit device tree: $(git -C "$DEST" log -1 --oneline) =="
+
+    # ---- Getar / Haptic (referensi: github.com/yudharn/OrangeFox-For-Marble) ----
+    # Menu "Haptic feedback" (Click/Double click/Tick/Thud/Pop/Heavy click) + pemilihan HAL saat runtime
+    # (IVibrator/default kalau jalan, kalau tidak HAL Xiaomi). Patch yang tidak cocok dilewati, build lanjut.
+    - name: Haptic - patch bootable/recovery
+      id: haptic
+      if: inputs.HAPTIC
+      run: |
+        case "${{ inputs.MANIFEST }}" in
+          fox_12.1) DIR=patches/bootable_recovery ;;
+          fox_16.0) DIR=patches/bootable_recovery16 ;;
+          *) echo "::notice::Belum ada patch haptic untuk ${{ inputs.MANIFEST }} -- getar biasa"; exit 0 ;;
+        esac
+        REC="$SRC/bootable/recovery"
+        shopt -s nullglob
+        PATCHES=("$GITHUB_WORKSPACE/$DIR"/*.patch)
+        [ ${#PATCHES[@]} -gt 0 ] || { echo "::warning::Tidak ada patch di $DIR"; exit 0; }
+        OK=1
+        for P in "${PATCHES[@]}"; do
+          N=$(basename "$P")
+          if git -C "$REC" apply -R --check "$P" 2>/dev/null; then
+            echo "$N sudah terpasang"
+          elif git -C "$REC" apply --check "$P" 2>/tmp/patch.err; then
+            git -C "$REC" apply "$P" && echo "== $N diterapkan =="
+          else
+            OK=0
+            echo "::warning::$N tidak cocok dengan source bootable/recovery -- dilewati"
+            cat /tmp/patch.err
+          fi
+        done
+        [ "$OK" -eq 1 ] && echo "applied=true" >> "$GITHUB_OUTPUT"
+        exit 0
+
+    # HAL qcom bawaan source hanya mengenal motor "qcom-hv-haptics"/"qti-haptics". Motor ingres bernama
+    # "awinic_haptic" (driver aw8697) -- ditambahkan di sini, sama seperti commit LineageOS
+    # "vibrator: Add support for awinic_haptic input device". Penanda .ingres_awinic dibaca BoardConfig.mk:
+    # tanpa penanda, HAL qcom tidak dibuild dan recovery memakai HAL Xiaomi saja.
+    - name: Haptic - dukungan motor awinic di HAL qcom
+      id: haptic_hal
+      if: inputs.HAPTIC
+      run: |
+        V="$SRC/vendor/qcom/opensource/vibrator"
+        F="$V/aidl/Vibrator.cpp"
+        if [ ! -f "$F" ]; then
+          echo "::notice::$F tidak ada (source tidak punya HAL qcom layout lama) -- pakai HAL Xiaomi saja"
+          exit 0
+        fi
+        if ! grep -q '"awinic_haptic"' "$F"; then
+          if grep -q 'strcmp(name, "qti-haptics")' "$F"; then
+            sed -i '0,/strcmp(name, "qti-haptics")/s//strcmp(name, "qti-haptics") \&\& strcmp(name, "awinic_haptic") \&\& strcmp(name, "aw8697_haptic")/' "$F"
+          fi
+        fi
+        if grep -q '"awinic_haptic"' "$F"; then
+          touch "$V/.ingres_awinic"
+          echo "applied=true" >> "$GITHUB_OUTPUT"
+          echo "== HAL qcom mengenali motor ingres =="
+          grep -n 'awinic_haptic' "$F"
+        else
+          echo "::warning::Tidak bisa menambah awinic_haptic ke $F -- HAL qcom dilewati, pakai HAL Xiaomi"
+        fi
+
+    # Hanya untuk fox_14.1/16.0. Otomatis dilewati kalau device.mk sudah benar.
+    - name: Patch device.mk (Android 14+)
+      if: inputs.MANIFEST != 'fox_12.1'
+      run: |
+        DM="$SRC/$DEVICE_PATH/device.mk"
+        [ -f "$DM" ] || exit 0
+        if grep -q 'inherit-product, \$(SRC_TARGET_DIR)/product/gsi_keys.mk)' "$DM"; then
+          sed -i 's#inherit-product, \$(SRC_TARGET_DIR)/product/gsi_keys.mk)#inherit-product-if-exists, $(SRC_TARGET_DIR)/product/developer_gsi_keys.mk)#' "$DM"
+          echo "Dipatch: gsi_keys.mk -> developer_gsi_keys.mk"
+        fi
+        if grep -q '^BOARD_API_LEVEL := ' "$DM" && ! grep -q 'ifndef RELEASE_BOARD_API_LEVEL' "$DM"; then
+          sed -i 's/^BOARD_API_LEVEL := \(.*\)$/ifndef RELEASE_BOARD_API_LEVEL\nBOARD_API_LEVEL := \1\nendif/' "$DM"
+          echo "Dipatch: BOARD_API_LEVEL dibungkus ifndef"
+        fi
+
+    # Modul yang bukan bagian recovery tapi sering bikin build error. Aman kalau tidak ada.
+    - name: Workaround modul bermasalah
+      run: |
+        if [ -d "$SRC/external/se_omapi" ]; then
+          rm -rf "$SRC/external/se_omapi"
+          mkdir -p "$SRC/external/se_omapi"
+          printf 'soong_namespace {\n}\n' > "$SRC/external/se_omapi/Android.bp"
+          echo "Distub: external/se_omapi"
+        fi
+        rm -rf "$SRC/hardware/interfaces/vibrator/aidl/default/example_java_client"
+        for f in \
+          bootable/recovery/openaes/src/oaes_lib.c \
+          bootable/recovery/openaes/src/isaac/rand.h \
+          bootable/recovery/openaes/src/isaac/rand.c
+        do
+          F="$SRC/$f"
+          if [ -f "$F" ] && ! grep -q 'Wunknown-warning-option' "$F"; then
+            sed -i '1i #pragma clang diagnostic ignored "-Wunknown-warning-option"\n#pragma clang diagnostic ignored "-Wdeprecated-non-prototype"' "$F"
+            echo "Dipatch: $f"
+          fi
+        done
+        # Clang Android 16 memakai -std=gnu23 sebagai default untuk C. Di C23, definisi fungsi gaya K&R
+        # milik openaes (mis. "void isaac(ctx) randctx *ctx;") jadi ERROR ("unknown type name 'ctx'",
+        # build #21). Paksa openaes memakai C17; aman juga untuk fox_12.1.
+        MK="$SRC/bootable/recovery/openaes/Android.mk"
+        if [ -f "$MK" ] && ! grep -q 'ingres-openaes-std' "$MK"; then
+          # Baris include di file ini diawali TAB (di dalam blok ifneq) -> pola mengizinkan spasi/TAB di depan.
+          sed -i 's/^\([[:space:]]*\)include \$(BUILD_\(SHARED_LIBRARY\|STATIC_LIBRARY\|EXECUTABLE\))/\1LOCAL_CONLYFLAGS += -std=gnu17 # ingres-openaes-std\n&/' "$MK"
+          echo "Dipatch: openaes/Android.mk -> -std=gnu17"
+          grep -n 'ingres-openaes-std' "$MK" || echo "::warning::pola include BUILD_*_LIBRARY tidak ketemu di $MK"
+        elif [ ! -f "$MK" ]; then
+          echo "::notice::$MK tidak ada -- lewati"
+        fi
+
+    # ---- Memori (pola OrangeFox16.yml milik yudharn) ----
+    # Analisis Soong Android 14/16 butuh RAM jauh lebih besar dari 16 GB runner. Run fox_16.0 sebelumnya:
+    # "The runner has received a shutdown signal" tepat saat soong_build mulai (RAM + swap 12 GB habis).
+    # Objek git di .repo/project-objects tidak dipakai build tapi makan puluhan GB -> dihapus untuk swap.
+    # Objek bootable/recovery disimpan (dipakai untuk hash codebase & nama branch di banner).
+    - name: Kosongkan disk (objek git repo sync)
+      run: |
+        PO="$SRC/.repo/project-objects"
+        df -h /
+        [ -d "$PO" ] || { echo "::notice::$PO tidak ada -- lewati"; exit 0; }
+        REV=$(git -C "$SRC/bootable/recovery" rev-parse --short=8 HEAD 2>/dev/null || true)
+        KEEP=$(cd "$SRC/bootable/recovery" 2>/dev/null && readlink -f "$(git rev-parse --git-path objects 2>/dev/null)" 2>/dev/null || true)
+        if [ -z "$REV" ] || [ -z "$KEEP" ] || [ ! -d "$KEEP" ]; then
+          echo "::warning::objek git bootable/recovery tidak terdeteksi -- tidak ada yang dihapus"; exit 0
+        fi
+        KEEP_DIR=$(dirname "$KEEP")
+        find "$PO" -type d -name '*.git' -prune -print | while read -r D; do
+          [ "$(readlink -f "$D")" = "$KEEP_DIR" ] && continue
+          rm -rf "$D"
+        done
+        echo "bootable/recovery setelah dibersihkan: $(git -C "$SRC/bootable/recovery" rev-parse --short=8 HEAD 2>/dev/null || echo RUSAK)"
+        df -h /
+
+    # Swapfile sebesar mungkin: sisa disk dikurangi 30 GB untuk out/, maksimal 40 GB.
+    # zram 100% RAM (kompresi lz4); kalau modul zram tidak ada, pakai zswap.
+    - name: Swap adaptif + zram
+      run: |
+        FREE_G=$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')
+        SWAP_G=$(( FREE_G - 30 ))
+        [ "$SWAP_G" -gt 40 ] && SWAP_G=40
+        echo "Disk kosong ${FREE_G} GB -> swapfile ${SWAP_G} GB"
+        sudo swapoff -a || true
+        sudo rm -f /swapfile
+        if [ "$SWAP_G" -ge 4 ]; then
+          sudo fallocate -l "${SWAP_G}G" /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile >/dev/null
+          sudo swapon /swapfile
+        else
+          echo "::warning::Disk tinggal ${FREE_G} GB -- swapfile tidak dibuat"
+        fi
+        if sudo modprobe zram 2>/dev/null; then
+          sudo apt-get install -yq zram-tools
+          echo -e 'ALGO=lz4\nPERCENT=100\nPRIORITY=100' | sudo tee /etc/default/zramswap
+          sudo systemctl restart zramswap.service || echo "::notice::zramswap gagal start -- swapfile saja"
+        else
+          Z=/sys/module/zswap/parameters
+          if [ -e "$Z/enabled" ]; then
+            for C in lz4 zstd lzo; do echo "$C" | sudo tee "$Z/compressor" >/dev/null 2>&1 && break; done
+            echo 40 | sudo tee "$Z/max_pool_percent" >/dev/null || true
+            echo Y | sudo tee "$Z/enabled" >/dev/null || true
+            echo "zram tidak ada -> zswap $(cat $Z/enabled) ($(cat $Z/compressor))"
+          fi
+        fi
+        sudo sysctl -w vm.min_free_kbytes=262144 vm.swappiness=100 || true
+        swapon --show
+        free -h
+        df -h /
+
+    - name: Build recovery
+      timeout-minutes: 180
+      run: |
+        cd "$SRC"
+        set +e
+        source build/envsetup.sh
+        export ALLOW_MISSING_DEPENDENCIES=true
+        # Batas lunak memori garbage collector Go (soong_build).
+        export GOMEMLIMIT=12GiB
+        export LC_ALL="C"
+        export FOX_MAINTAINER_PATCH_VERSION="${{ inputs.PATCH_VERSION }}"
+        if [ "${{ inputs.VARIANT }}" = "Default" ]; then
+          export FOX_VARIANT="Default"
+          export FOX_VANILLA_BUILD=1
+        else
+          export FOX_VARIANT="HyperOS"
+          export FOX_VANILLA_BUILD=0
+        fi
+        # Diulang di sini sebagai jaring pengaman (juga ada di vendorsetup.sh).
+        export OF_SCREEN_H=2400
+
+        # lunch: format lama 2-bagian dulu, lalu 3-bagian (release-config Android 14+).
+        PRODUCT="$MAKEFILE_NAME"
+        VARIANT="eng"
+        LUNCH_OK=0
+        if lunch "${PRODUCT}-${VARIANT}"; then
+          LUNCH_OK=1
+        else
+          MAPFILE="build/release/release_config_map.textproto"
+          ALIASES=""
+          if [ -f "$MAPFILE" ]; then
+            ALIASES=$(grep -A2 --no-group-separator 'aliases:' "$MAPFILE" | grep -E 'name:|target:' | sed 's/.*: *"\([^"]*\)".*/\1/' | sort -u)
+          fi
+          for REL in $(echo "$ALIASES $RELEASES" | tr ' ' '\n' | awk 'NF && !seen[$0]++'); do
+            echo "== Mencoba: lunch ${PRODUCT}-${REL}-${VARIANT} =="
+            if lunch "${PRODUCT}-${REL}-${VARIANT}"; then
+              LUNCH_OK=1
+              break
+            fi
+          done
+        fi
+        if [ "$LUNCH_OK" -ne 1 ]; then
+          echo "::error::Semua percobaan lunch gagal. Cek MAKEFILE_NAME di AndroidProducts.mk."
+          exit 1
+        fi
+
+        # vendorsetup.sh di device tree menimpa maintainer & avatar dengan milik kingD2N -> set ulang setelah lunch.
+        export OF_MAINTAINER='${{ env.OF_MAINTAINER }}'
+        unset OF_MAINTAINER_AVATAR
+        echo "== FOX_VARIANT=$FOX_VARIANT | maintainer=$OF_MAINTAINER =="
+
+        # Lindungi agen runner dari OOM killer: kalau RAM habis, yang mati proses build (error terbaca
+        # di log), bukan runner-nya ("runner has received a shutdown signal" tanpa log).
+        for P in $(pgrep -f 'Runner.Listener|Runner.Worker' || true); do
+          echo -1000 | sudo tee "/proc/$P/oom_score_adj" >/dev/null || true
+        done
+
+        # Monitor RAM/swap/disk tiap 60 detik -> resource-monitor.log
+        CG=/sys/fs/cgroup/ofox-build
+        MON_LOG="$WORK/resource-monitor.log"
+        ( while sleep 60; do
+            BIG=$(ps -eo rss=,comm= --sort=-rss | awk 'NR==1{printf "%s %d MB", $2, $1/1024}')
+            echo "[monitor $(date -u +%H:%M:%S)] $(free -m | awk '/^Mem:/{printf "RAM %d/%d MB", $3, $2} /^Swap:/{printf " | swap %d/%d MB", $3, $2}') | terbesar: ${BIG} | disk kosong $(df -h / | awk 'NR==2{print $4}')" | tee -a "$MON_LOG"
+          done ) &
+        MON_PID=$!
+
+        # Build di cgroup sendiri (memory.max = RAM - 1 GB, swap bebas); cgroup runner diberi memory.min 1 GB
+        # supaya heartbeat runner ke GitHub tetap jalan.
+        TOTAL_MB=$(free -m | awk '/^Mem:/{print $2}')
+        MAX_MB=$(( TOTAL_MB - 1024 ))
+        SHELL_PID=$$
+        RUNNER_CG=$(awk -F'::' 'NR==1{print $2}' /proc/$SHELL_PID/cgroup 2>/dev/null)
+        CG_ERR=""
+        if ! grep -qw memory /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+          CG_ERR="controller memory tidak aktif"
+        elif ! sudo mkdir -p "$CG"; then
+          CG_ERR="mkdir $CG gagal"
+        elif ! echo "${MAX_MB}M" | sudo tee "$CG/memory.max" >/dev/null; then
+          CG_ERR="tulis memory.max gagal"
+        elif ! echo "$SHELL_PID" | sudo tee "$CG/cgroup.procs" >/dev/null; then
+          CG_ERR="pindah PID ke $CG gagal"
+        fi
+        if [ -z "$CG_ERR" ]; then
+          D=/sys/fs/cgroup
+          for PART in $(echo "${RUNNER_CG#/}" | tr '/' ' '); do
+            D="$D/$PART"
+            [ -e "$D/memory.min" ] || continue
+            echo 1G | sudo tee "$D/memory.min" >/dev/null 2>&1 || true
+          done
+          echo "Build di cgroup $CG (memory.max ${MAX_MB}M), runner memory.min 1G"
+        else
+          echo "::warning::cgroup memori tidak aktif: $CG_ERR"
+          CG=""
+        fi
+
+        # Tidak perlu "make clean": runner selalu baru, folder out/ belum ada.
+        mka adbd "${BUILD_TARGET}image" -j$(nproc --all) 2>&1 | tee "$WORK/build.log"
+        RC=${PIPESTATUS[0]}
+        kill "$MON_PID" 2>/dev/null || true
+        if [ -n "$CG" ] && [ -r "$CG/memory.events" ]; then
+          cat "$CG/memory.events"
+          if [ "$RC" -ne 0 ] && grep -qE '^oom_kill [1-9]' "$CG/memory.events"; then
+            echo "::error::Build dihentikan OOM killer (RAM + swap habis). Lihat resource-monitor.log."
+          fi
+        fi
+        exit "$RC"
+
+    - name: Upload build log (kalau gagal)
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: build-log-${{ github.run_id }}
+        path: |
+          ${{ env.WORK }}/build.log
+          ${{ env.WORK }}/resource-monitor.log
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Cek hasil build
+      id: verify
+      run: |
+        IMG=$(find "$FOX_OUT" -maxdepth 4 -type f -name "${BUILD_TARGET}.img" 2>/dev/null | head -n1)
+        ZIP=$(grep -m1 '^Recovery zip:' "$WORK/build.log" 2>/dev/null | sed 's/^Recovery zip:[[:space:]]*//')
+        [ -f "$ZIP" ] || ZIP=$(find "$FOX_OUT" -maxdepth 4 -type f -iname 'OrangeFox-*.zip' 2>/dev/null | head -n1)
+        echo "img: ${IMG:-tidak ada}"
+        echo "zip: ${ZIP:-tidak ada}"
+        if [ -z "$IMG" ] && [ -z "$ZIP" ]; then
+          echo "::error::Tidak ada ${BUILD_TARGET}.img / OrangeFox-*.zip di $FOX_OUT"
+          find "$FOX_OUT" -maxdepth 3 2>/dev/null | head -50
+          exit 1
+        fi
+        mkdir -p "$WORK/release"
+        [ -n "$IMG" ] && cp -f "$IMG" "$WORK/release/"
+        [ -n "$ZIP" ] && cp -f "$ZIP" "$WORK/release/"
+        ls -al "$WORK/release"
+
+    - name: Upload ke Release
+      uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+      with:
+        files: ${{ env.WORK }}/release/*
+        name: ${{ env.DEVICE_NAME }}-${{ steps.cfg.outputs.short }}-${{ inputs.VARIANT }}-${{ github.run_id }}
+        tag_name: ${{ github.run_id }}
+        fail_on_unmatched_files: true
+        body: |
+          | | |
+          |---|---|
+          | 📱 **Device** | POCO F4 GT (`${{ env.DEVICE_NAME }}`) |
+          | 🦊 **Recovery** | OrangeFox Recovery Project |
+          | 🌿 **Manifest** | ${{ inputs.MANIFEST }} (${{ steps.cfg.outputs.info }}) |
+          | 🎨 **Variant** | ${{ inputs.VARIANT }} |
+          | 🌳 **Tree Branch** | `${{ inputs.DEVICE_TREE_BRANCH }}` |
+          | 🛠️ **Toolchain** | OpenJDK ${{ steps.cfg.outputs.jdk }} (Zulu) |
+          | 🔗 **Sync Commit** | [`${{ steps.sync.outputs.sync-commit }}`](https://gitlab.com/OrangeFox/sync/-/commit/${{ steps.sync.outputs.sync-commit }}) |
+          | 📳 **Haptic** | ${{ steps.haptic.outputs.applied == 'true' && 'Menu Haptic feedback' || 'Getar biasa' }} · HAL ${{ steps.haptic_hal.outputs.applied == 'true' && 'qcom (efek) + Xiaomi' || 'Xiaomi' }} |
+          | 👤 **Maintainer** | ${{ env.OF_MAINTAINER }} (patch ${{ inputs.PATCH_VERSION }}) |
+
+          ---
+          ### ✨ OrangeFox Recovery — ingres ✨
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
