@@ -317,13 +317,13 @@ jobs:
         echo "bootable/recovery setelah dibersihkan: $(git -C "$SRC/bootable/recovery" rev-parse --short=8 HEAD 2>/dev/null || echo RUSAK)"
         df -h /
 
-    # Swapfile sebesar mungkin: sisa disk dikurangi 30 GB untuk out/, maksimal 40 GB.
+    # Swapfile sebesar mungkin: sisa disk dikurangi 30 GB untuk out/, maksimal 28 GB.
     # zram 100% RAM (kompresi lz4); kalau modul zram tidak ada, pakai zswap.
     - name: Swap adaptif + zram
       run: |
         FREE_G=$(df --output=avail -BG / | tail -n1 | tr -dc '0-9')
         SWAP_G=$(( FREE_G - 30 ))
-        [ "$SWAP_G" -gt 40 ] && SWAP_G=40
+        [ "$SWAP_G" -gt 28 ] && SWAP_G=28
         echo "Disk kosong ${FREE_G} GB -> swapfile ${SWAP_G} GB"
         sudo swapoff -a || true
         sudo rm -f /swapfile
@@ -412,12 +412,20 @@ jobs:
           echo -1000 | sudo tee "/proc/$P/oom_score_adj" >/dev/null || true
         done
 
-        # Monitor RAM/swap/disk tiap 60 detik -> resource-monitor.log
+        # Monitor + penjaga tiap 15 detik -> resource-monitor.log. Kalau disk/memori hampir habis, build
+        # dihentikan supaya runner tetap hidup dan log sempat diunggah.
         CG=/sys/fs/cgroup/ofox-build
         MON_LOG="$WORK/resource-monitor.log"
-        ( while sleep 60; do
+        ( while sleep 15; do
             BIG=$(ps -eo rss=,comm= --sort=-rss | awk 'NR==1{printf "%s %d MB", $2, $1/1024}')
             echo "[monitor $(date -u +%H:%M:%S)] $(free -m | awk '/^Mem:/{printf "RAM %d/%d MB", $3, $2} /^Swap:/{printf " | swap %d/%d MB", $3, $2}') | terbesar: ${BIG} | disk kosong $(df -h / | awk 'NR==2{print $4}')" | tee -a "$MON_LOG"
+            DISK_MB=$(df --output=avail -BM / | tail -n1 | tr -dc '0-9')
+            MEM_MB=$(awk '/^(MemAvailable|SwapFree):/{s+=$2} END{printf "%d", s/1024}' /proc/meminfo)
+            if [ "$DISK_MB" -lt 3072 ] || [ "$MEM_MB" -lt 1536 ]; then
+              echo "::error::Build dihentikan penjaga: disk kosong ${DISK_MB} MB, RAM+swap tersedia ${MEM_MB} MB" | tee -a "$MON_LOG"
+              sudo pkill -KILL -f 'soong_ui|soong_build|ckati|/ninja ' || true
+              break
+            fi
           done ) &
         MON_PID=$!
 
