@@ -32,11 +32,6 @@ on:
         options:
           - 'HyperOS'
           - 'Default'
-      HAPTIC:
-        description: 'Menu Haptic feedback + HAL vibrator qcom (pola OrangeFox-For-Marble). Hapus centang = getar biasa saja.'
-        required: true
-        type: boolean
-        default: true
       PATCH_VERSION:
         description: 'Nomor patch (jadi akhiran versi, mis. R11.x_2)'
         required: true
@@ -185,65 +180,19 @@ jobs:
         fi
         echo "== Commit device tree: $(git -C "$DEST" log -1 --oneline) =="
 
-    # ---- Getar / Haptic (referensi: github.com/yudharn/OrangeFox-For-Marble) ----
-    # Menu "Haptic feedback" (Click/Double click/Tick/Thud/Pop/Heavy click) + pemilihan HAL saat runtime
-    # (IVibrator/default kalau jalan, kalau tidak HAL Xiaomi). Patch yang tidak cocok dilewati, build lanjut.
-    - name: Haptic - patch bootable/recovery
-      id: haptic
-      if: inputs.HAPTIC
+    # Getar dimatikan total: di perangkat ini haptic membuat recovery hang.
+    - name: Matikan haptic/getar
       run: |
-        case "${{ inputs.MANIFEST }}" in
-          fox_12.1) DIR=patches/bootable_recovery ;;
-          fox_16.0) DIR=patches/bootable_recovery16 ;;
-          *) echo "::notice::Belum ada patch haptic untuk ${{ inputs.MANIFEST }} -- getar biasa"; exit 0 ;;
-        esac
-        REC="$SRC/bootable/recovery"
-        shopt -s nullglob
-        PATCHES=("$GITHUB_WORKSPACE/$DIR"/*.patch)
-        [ ${#PATCHES[@]} -gt 0 ] || { echo "::warning::Tidak ada patch di $DIR"; exit 0; }
-        OK=1
-        for P in "${PATCHES[@]}"; do
-          N=$(basename "$P")
-          if git -C "$REC" apply -R --check "$P" 2>/dev/null; then
-            echo "$N sudah terpasang"
-          elif git -C "$REC" apply --check "$P" 2>/tmp/patch.err; then
-            git -C "$REC" apply "$P" && echo "== $N diterapkan =="
-          else
-            OK=0
-            echo "::warning::$N tidak cocok dengan source bootable/recovery -- dilewati"
-            cat /tmp/patch.err
-          fi
-        done
-        [ "$OK" -eq 1 ] && echo "applied=true" >> "$GITHUB_OUTPUT"
-        exit 0
-
-    # HAL qcom bawaan source hanya mengenal motor "qcom-hv-haptics"/"qti-haptics". Motor ingres bernama
-    # "awinic_haptic" (driver aw8697) -- ditambahkan di sini, sama seperti commit LineageOS
-    # "vibrator: Add support for awinic_haptic input device". Penanda .ingres_awinic dibaca BoardConfig.mk:
-    # tanpa penanda, HAL qcom tidak dibuild dan recovery memakai HAL Xiaomi saja.
-    - name: Haptic - dukungan motor awinic di HAL qcom
-      id: haptic_hal
-      if: inputs.HAPTIC
-      run: |
-        V="$SRC/vendor/qcom/opensource/vibrator"
-        F="$V/aidl/Vibrator.cpp"
-        if [ ! -f "$F" ]; then
-          echo "::notice::$F tidak ada (source tidak punya HAL qcom layout lama) -- pakai HAL Xiaomi saja"
-          exit 0
+        cd "$SRC/$DEVICE_PATH"
+        sed -i '/^TW_SUPPORT_INPUT_AIDL_HAPTICS/d' BoardConfig.mk
+        printf '\nTW_NO_HAPTICS := true\n' >> BoardConfig.mk
+        rm -f recovery/root/system/etc/init/vendor.qti.hardware.vibrator.service.rc \
+              recovery/root/vendor/etc/init/vendor.xiaomi.hardware.vibratorfeature.service.rc
+        # Gagal di sini kalau device tree berubah dan masih ada yang menyalakan HAL getar.
+        if grep -rnE '^[[:space:]]*start .*vibrat' recovery/root; then
+          echo "::error::Masih ada service getar yang dinyalakan"; exit 1
         fi
-        if ! grep -q '"awinic_haptic"' "$F"; then
-          if grep -q 'strcmp(name, "qti-haptics")' "$F"; then
-            sed -i '0,/strcmp(name, "qti-haptics")/s//strcmp(name, "qti-haptics") \&\& strcmp(name, "awinic_haptic") \&\& strcmp(name, "aw8697_haptic")/' "$F"
-          fi
-        fi
-        if grep -q '"awinic_haptic"' "$F"; then
-          touch "$V/.ingres_awinic"
-          echo "applied=true" >> "$GITHUB_OUTPUT"
-          echo "== HAL qcom mengenali motor ingres =="
-          grep -n 'awinic_haptic' "$F"
-        else
-          echo "::warning::Tidak bisa menambah awinic_haptic ke $F -- HAL qcom dilewati, pakai HAL Xiaomi"
-        fi
+        grep -n 'HAPTICS' BoardConfig.mk
 
     # Hanya untuk fox_14.1/16.0. Otomatis dilewati kalau device.mk sudah benar.
     - name: Patch device.mk (Android 14+)
@@ -516,7 +465,7 @@ jobs:
           | 🌳 **Tree Branch** | `${{ inputs.DEVICE_TREE_BRANCH }}` |
           | 🛠️ **Toolchain** | OpenJDK ${{ steps.cfg.outputs.jdk }} (Zulu) |
           | 🔗 **Sync Commit** | [`${{ steps.sync.outputs.sync-commit }}`](https://gitlab.com/OrangeFox/sync/-/commit/${{ steps.sync.outputs.sync-commit }}) |
-          | 📳 **Haptic** | ${{ steps.haptic.outputs.applied == 'true' && 'Menu Haptic feedback' || 'Getar biasa' }} · HAL ${{ steps.haptic_hal.outputs.applied == 'true' && 'qcom (efek) + Xiaomi' || 'Xiaomi' }} |
+          | 📳 **Haptic** | Dimatikan |
           | 👤 **Maintainer** | ${{ env.OF_MAINTAINER }} (patch ${{ inputs.PATCH_VERSION }}) |
 
           ---
